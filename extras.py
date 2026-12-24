@@ -34,156 +34,6 @@ _CACHE: dict = {}      # repo -> (ts, text_by_file)
 CACHE_TTL = 120
 
 
-def _parse_repo(url: str):
-    m = _REPO_RE.match((url or "").strip())
-    if not m:
-        raise HTTPException(status_code=400, detail="آدرس ریپو باید مثل https://github.com/user/repo باشد")
-    return m.group(1), m.group(2)
-
-
-def _hdrs(api: bool = False) -> dict:
-    h = {"User-Agent": "Nexora-Scanner"}
-    if api:
-        h["Accept"] = "application/vnd.github+json"
-    if GITHUB_TOKEN:
-        h["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-    return h
-
-
-def _hint_scheme(name: str) -> str:
-    n = name.lower()
-    if "socks5" in n or "sock5" in n:
-        return "socks5"
-    if "socks4" in n:
-        return "socks4"
-    if "http" in n:
-        return "http"
-    return "auto"
-
-
-async def _get_text(client: httpx.AsyncClient, url: str) -> str:
-    async with client.stream("GET", url, headers=_hdrs()) as r:
-        if r.status_code >= 400:
-            raise RuntimeError(f"{r.status_code}")
-        buf, n = [], 0
-        async for ch in r.aiter_bytes():
-            buf.append(ch)
-            n += len(ch)
-            if n >= MAX_FILE_BYTES:
-                break
-    return b"".join(buf)[:MAX_FILE_BYTES].decode("utf-8", errors="ignore")
-
-
-async def _walk(client, owner, repo, path="", depth=0, out=None):
-    """لیست فایل‌های متنی ریپو با GitHub API (تا عمق ۲)."""
-    out = out if out is not None else []
-    r = await client.get(f"https://api.github.com/repos/{owner}/{repo}/contents/{path}", headers=_hdrs(True))
-    if r.status_code == 403:
-        raise RuntimeError("rate")
-    if r.status_code >= 400:
-        raise RuntimeError(f"api {r.status_code}")
-    items = r.json()
-    if isinstance(items, dict):
-        items = [items]
-    for it in items:
-        if len(out) >= MAX_FILES:
-            break
-        if it.get("type") == "file" and it["name"].lower().endswith(_LIST_EXT) and it.get("size", 0) <= MAX_FILE_BYTES:
-            if it.get("download_url"):
-                out.append((it["path"], it["download_url"]))
-        elif it.get("type") == "dir" and depth < 2 and not it["name"].startswith("."):
-            await _walk(client, owner, repo, it["path"], depth + 1, out)
-    return out
-
-
-async def fetch_repo_texts(repo_url: str) -> dict:
-    owner, repo = _parse_repo(repo_url)
-    key = f"{owner}/{repo}"
-    hit = _CACHE.get(key)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1]
-    texts: dict = {}
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        files = []
-        try:
-            files = await _walk(client, owner, repo)
-        except Exception as exc:
-            logger.warning(f"github api listing failed ({exc}); trying common file names")
-        if not files:   # fallback بدون API: نام‌های رایج روی main/master
-            for br in ("main", "master"):
-                for nm in _FALLBACK_NAMES:
-                    files.append((nm, f"https://raw.githubusercontent.com/{owner}/{repo}/{br}/{nm}"))
-        sem = asyncio.Semaphore(8)
-
-        async def one(path, url):
-            async with sem:
-                try:
-                    texts[path] = await _get_text(client, url)
-                except Exception:
-                    pass
-        await asyncio.gather(*(one(p, u) for p, u in files))
-    texts = {k: v for k, v in texts.items() if v.strip()}
-    if not texts:
-        raise HTTPException(status_code=400, detail="هیچ فایل لیست مسیر‌ای در ریپو پیدا نشد (ریپو باید public باشد و فایل‌های txt/list/csv/json داشته باشد)")
-    _CACHE[key] = (time.time(), texts)
-    return texts
-
-
-def candidates_from_texts(texts: dict, default_scheme: str, cap: int):
-    """فایل‌ها → کاندیدها. پروتکل از اسم فایل (socks5.txt/http.txt) یا scheme:// داخل خط حدس زده می‌شود."""
-    cands, seen = [], set()
-    for path, txt in texts.items():
-        fname = path.rsplit("/", 1)[-1]
-        sc = _hint_scheme(fname)
-        sc = default_scheme if sc == "auto" else sc
-        if fname.lower().endswith((".json", ".md")):
-            lines = [f"{(m.group(1) + '://') if m.group(1) else ''}{m.group(2)}:{m.group(3)}" for m in _ADDR_RE.finditer(txt)]
-        else:
-            lines = txt.replace("\r", "\n").replace(",", "\n").split("\n")
-        for line in lines:
-            c = op.parse_candidate(line, sc)
-            if not c:
-                continue
-            k = (c["host"], c["port"])
-            if k in seen:
-                continue
-            seen.add(k)
-            cands.append(c)
-    random.shuffle(cands)           # هر اسکن بخش متفاوتی از لیست‌های بزرگ را می‌گیرد
-    truncated = len(cands) > cap
-    return cands[:cap], truncated
-
-
-@router.post("/api/routes/scan/github")
-async def api_scan_github(request: Request, _=Depends(op.require_owner)):
-    """body: {repo?: url, protocol?: auto|socks5|socks4|http, samples, tls, speed, concurrency, timeout}"""
-    body = await op._json_body(request)
-    op._purge_jobs()
-    if op._active_jobs() >= op.SCAN_MAX_ACTIVE_JOBS:
-        raise HTTPException(status_code=429, detail="یک اسکن دیگر در حال اجراست؛ صبر کن یا لغوش کن")
-    repo = str(body.get("repo") or DEFAULT_REPO).strip()
-    if not repo:
-        raise HTTPException(status_code=400, detail="repo url is not configured")
-    proto = str(body.get("protocol") or "auto").strip().lower()
-    proto = "auto" if proto == "auto" else op._norm_scheme(proto)
-    texts = await fetch_repo_texts(repo)
-    cap = max(50, min(20000, safe_int(body.get("max", op.SCAN_JOB_MAX_CANDIDATES), minimum=50, maximum=20000)))
-    cands, truncated = candidates_from_texts(texts, proto, cap)
-    ok, blocked = [], 0
-    for c in cands:
-        if await op._host_is_blocked(c["host"]):
-            blocked += 1
-        else:
-            ok.append(c)
-    if not ok:
-        raise HTTPException(status_code=400, detail="هیچ مسیر معتبری در فایل‌های ریپو پیدا نشد (فرمت host:port)")
-    job = op._start_job("scan", ok, op._job_opts(body),
-                        {"blocked": blocked, "truncated": truncated, "source": "github"})
-    op.log_activity("network", f"اسکن گیت‌هاب شروع شد: {len(ok)} مسیر از {len(texts)} فایل", "ok")
-    return {"ok": True, "job_id": job["id"], "total": job["total"], "blocked": blocked,
-            "truncated": truncated, "files": len(texts), "repo": repo}
-
-
 # ═════════════════════════ لینک دانلود اپلیکیشن ═════════════════════════
 # دکمه‌ی «دانلود اپلیکیشن» یک صفحه‌ی دلخواه را (مثلاً Google Play یا صفحه‌ی دانلود) در تب جدید باز می‌کند.
 # لینک را مالک پنل یک‌بار از خود دکمه (آیکون مداد) تنظیم می‌کند؛ یا با env: APP_DOWNLOAD_URL
@@ -280,7 +130,7 @@ async def create_all_protocols(request, body: dict, cfg: dict, profile: str, por
     sub_id, sub = await M.create_sub_group(name=(custom or M.sanitize_config_name(name))[:60] or "NexoraPanel-all",
                                            desc="همه‌ی پروتکل‌ها · بهترین تنظیم خودکار")
     members = [("vless-ws", "WS+TLS"), ("xhttp-packet-up", "XHTTP packet-up"), ("xhttp-stream-up", "XHTTP stream-up")]
-    tcp = await detect_tcp(request)
+    tcp = {"host": host, "port": 0}
     if tcp["include"]:
         members.append(("vless-tcp", f"TCP:{tcp['port']}"))
     created, items = [], []
@@ -433,47 +283,6 @@ async def _can_connect(host: str, port: int, timeout: float = 4.0) -> bool:
         return True
     except Exception:
         return False
-
-
-async def detect_tcp(request=None, apply: bool = True) -> dict:
-    """پورت TCP خام را خودش پیدا و بررسی می‌کند:
-    ۱) ریلی TCP واقعاً روشن است؟  ۲) پورت (تنظیم‌شده یا پیش‌فرض TCP_LISTEN_PORT)  ۳) از بیرون قابل‌اتصال است؟
-    اگر قابل‌اتصال بود و در تنظیمات خالی بود، خودش در تنظیمات ذخیره می‌کند تا لینک TCP درست ساخته شود."""
-    import main as M
-    try:
-        import stream_raw
-        running = stream_raw._server is not None
-        listen = int(stream_raw.TCP_LISTEN_PORT)
-    except Exception:
-        running, listen = False, int(os.environ.get("TCP_LISTEN_PORT", "6543"))
-    host = (M.CONFIG.get("tcp_public_host") or "").strip() or M.get_host(request)
-    cfg_port = str(M.CONFIG.get("tcp_public_port") or "").strip()
-    port = int(cfg_port) if cfg_port.isdigit() else listen
-    out = {"running": running, "listen_port": listen, "host": host, "port": port, "reachable": False,
-           "include": False, "reason": ""}
-    if not running:
-        out["reason"] = "ریلی TCP روی این سرور روشن نیست"
-        return out
-    out["reachable"] = await _can_connect(host, port)
-    if out["reachable"]:
-        out["include"] = True
-        if apply and not cfg_port:
-            M.CONFIG["tcp_public_port"] = str(port)
-            if not (M.CONFIG.get("tcp_public_host") or "").strip():
-                M.CONFIG["tcp_public_host"] = host
-            await M.save_state()
-        out["reason"] = f"پورت {port} از بیرون باز است"
-    elif cfg_port:
-        out["include"] = True      # مالک پورت را دستی تنظیم کرده (ممکن است hairpin روی هاست بسته باشد)
-        out["reason"] = f"پورت {port} را خودت تنظیم کرده‌ای؛ از داخل سرور قابل تست نبود ولی استفاده شد"
-    else:
-        out["reason"] = f"پورت {port} از بیرون بسته است (هاست تک‌پورتی؟) — TCP ساخته نشد"
-    return out
-
-
-@router.get("/api/tcp/detect")
-async def api_tcp_detect(request: Request, _=Depends(op.require_auth)):
-    return {"ok": True, **(await detect_tcp(request, apply=False))}
 
 
 # ═════════════════════ سرور واقعی: Xray (Reality) + WireGuard ═════════════════════
@@ -898,25 +707,6 @@ async def xs_probe(kind, link: dict, M, host, port, tcp):
     t0 = loop.time()
     ok = await _can_connect(h, p, 3.0)
     return max(round((loop.time() - t0) * 1000), 1) if ok else None
-
-
-@router.post("/api/xray-server/ping")
-async def xs_ping(request: Request, _=Depends(op.require_auth)):
-    import main as M
-    body = await request.json()
-    host = M.get_host(request)
-    tcp = await detect_tcp(request)
-    out = {}
-    for uid in list(body.get("uuids") or [])[:60]:
-        l = M.LINKS.get(uid)
-        if not l:
-            continue
-        out[uid] = await xs_probe(l.get("xs"), l, M, host, 443, tcp)
-    _ok = {k: v for k, v in out.items() if isinstance(v, int)}
-    _srv = {k: v for k, v in _ok.items() if (M.LINKS.get(k, {}).get("xs_server"))}
-    if _srv:      # وقتی سرور انتخاب شده، «بهترین» فقط بین کانفیگ‌های همان سرور است
-        _ok = _srv
-    return {"ok": True, "pings": out, "best": (min(_ok, key=_ok.get) if _ok else None)}
 
 
 @router.get("/api/xray-server")

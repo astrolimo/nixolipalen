@@ -162,6 +162,12 @@ async def websocket_tunnel(ws: WebSocket, uuid: str):
 
         command, address, port, payload = await parse_vless_header(first_chunk)
 
+        if command != 1:
+            # UDP/QUIC is not relayed: close at once so the client falls back to TCP
+            # immediately instead of waiting on a dead tunnel (QUIC timeout made pages crawl).
+            await ws.close(code=1000)
+            return
+
         if not await check_and_use(uuid, len(first_chunk)):
             await ws.close(code=1008, reason="quota/disabled")
             return
@@ -175,6 +181,11 @@ async def websocket_tunnel(ws: WebSocket, uuid: str):
         if sock:
             import socket
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for _opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, _opt, 2 * 1024 * 1024)
+                except OSError:
+                    pass
 
         if payload:
             writer.write(payload)

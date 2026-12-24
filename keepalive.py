@@ -13,7 +13,7 @@ import time
 
 import httpx
 
-ENABLED = os.environ.get("KEEPALIVE_ENABLED", "1").strip() not in ("0", "false", "False", "no")
+ENABLED = os.environ.get("KEEPALIVE_ENABLED", "0").strip() not in ("0", "false", "False", "no")
 INTERVAL = max(60, int(os.environ.get("KEEPALIVE_INTERVAL", "240") or 240))
 
 STATS = {"ok": 0, "fail": 0, "last_ok": 0.0, "last_error": "", "last_target": ""}

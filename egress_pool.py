@@ -6,10 +6,9 @@ import os
 import re
 import secrets
 import socket
-import ssl
 import time
 from datetime import datetime
-from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -59,7 +58,6 @@ PROBE_ENDPOINTS = [                                   # (host, port, path, kind)
 
 MAX_ROUTES = 300
 FALLBACK_DIRECT = _env_flag("OUTBOUND_FALLBACK_DIRECT")
-ALLOW_PRIVATE_TARGETS = _env_flag("SCAN_ALLOW_PRIVATE")
 
 # ── egress policy: dest port allowlist, public-only targets, optional chain (dormant when unset) ──
 ALLOWED_PORTS = {int(x) for x in (os.environ.get("ALLOWED_PORTS") or "443,80,8443,2053,2083,2087,2096,8080").split(",") if x.strip().isdigit()}
@@ -111,22 +109,10 @@ async def _screen_target(address: str, port: int):
         if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
                 or ip.is_multicast or ip.is_unspecified):
             return f"target {ip} is not public", address
-    return None, (str(ips[0]) if ips else address)
-
-# محدودیت‌های اسکن
-SCAN_MAX_TEXT_BYTES = 1_000_000
-SCAN_URL_MAX_BYTES = 2_000_000
-SCAN_JOB_MAX_CANDIDATES = _env_int("SCAN_JOB_MAX_CANDIDATES", 3000, 50, 20000)
-SCAN_DEFAULT_CONCURRENCY = 40
-SCAN_MAX_CONCURRENCY = _env_int("SCAN_MAX_CONCURRENCY", 100, 5, 300)
-SCAN_MAX_ACTIVE_JOBS = 2
-SCAN_JOB_TTL = 1800
-SCAN_CAND_HARD_CAP = 45.0        # سقف زمان برای هر کاندید (همه‌ی مراحل)
-# سازگاری با نسخه‌ی قبل (endpoint همزمان قدیمی)
-SCAN_MAX_CANDIDATES = 60
-SCAN_CONCURRENCY = 20
-SCAN_TCP_TIMEOUT = 3.0
-SCAN_PROBE_TIMEOUT = 6.0
+    # Prefer IPv4: Railway containers usually have no IPv6 route, so dialing an
+    # AAAA first hangs until timeout (IPv6-heavy sites like YouTube stall).
+    v4 = [ip for ip in ips if ip.version == 4]
+    return None, (str((v4 or ips)[0]) if ips else address)
 
 # circuit-breaker روی relay
 BREAKER_THRESHOLD = 3
@@ -402,7 +388,7 @@ def _ip_not_public(ip) -> bool:
 
 async def _host_is_blocked(host: str) -> bool:
     """جلوگیری از SSRF: آدرس‌های لوکال/خصوصی/link-local تست نمی‌شن."""
-    if ALLOW_PRIVATE_TARGETS:
+    if _env_flag("ALLOW_PRIVATE_EGRESS"):
         return False
     try:
         return _ip_not_public(ipaddress.ip_address(host))
@@ -530,7 +516,7 @@ async def _http_get(sock, host: str, path: str, timeout: float, limit: int = 163
     buf = b""
     try:
         writer.write(
-            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Nexora-Scanner/2\r\n"
+            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
             f"Accept: application/json\r\nConnection: close\r\n\r\n".encode()
         )
         await writer.drain()
@@ -584,99 +570,6 @@ def _normalize_geo(kind: str, data) -> dict | None:
     return None
 
 
-async def _geo_probe(c: dict, timeout: float) -> dict | None:
-    """IP/کشور/ISP «خروجی» (چیزی که سایت‌ها می‌بینن) از داخل تونل."""
-    for host, port, path, kind in PROBE_ENDPOINTS:
-        try:
-            sock = await _tunnel(c, host, port, timeout)
-            code, body = await _http_get(sock, host, path, timeout)
-            if code != 200:
-                continue
-            geo = _normalize_geo(kind, _json_from_body(body))
-            if geo:
-                return geo
-        except Exception:
-            continue
-    return None
-
-
-def _tls_context() -> ssl.SSLContext:
-    return ssl.create_default_context()
-
-
-async def _tls_check(c: dict, timeout: float) -> tuple:
-    """(state, ms): clean = گواهی واقعی تایید شد | intercepted = رهگیری TLS (MITM) |
-    blocked = مسیر اتصال ۴۴۳ / TLS را اجازه نداد."""
-    try:
-        sock = await _tunnel(c, TLS_TARGET[0], TLS_TARGET[1], timeout)
-    except Exception:
-        return "blocked", None
-    started = time.perf_counter()
-    writer = None
-    try:
-        _, writer = await asyncio.open_connection(
-            sock=sock, ssl=_tls_context(), server_hostname=TLS_TARGET[0], ssl_handshake_timeout=timeout,
-        )
-        return "clean", round((time.perf_counter() - started) * 1000, 1)
-    except ssl.SSLCertVerificationError:
-        return "intercepted", None
-    except ssl.SSLError as exc:
-        return ("intercepted" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else "blocked"), None
-    except Exception:
-        _close_sock(sock)
-        return "blocked", None
-    finally:
-        if writer is not None:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
-
-
-async def _speed_test(c: dict, timeout: float):
-    """سرعت دانلود (Mbps) از داخل تونل؛ None اگه داده‌ی کافی نیومد."""
-    host, port, path = SPEED_TARGET
-    sock = await _tunnel(c, host, port, timeout)
-    writer = None
-    try:
-        reader, writer = await asyncio.open_connection(
-            sock=sock, ssl=_tls_context(), server_hostname=host, ssl_handshake_timeout=timeout,
-        )
-        writer.write(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Nexora-Scanner/2\r\nConnection: close\r\n\r\n".encode())
-        await writer.drain()
-        data = b""
-        while b"\r\n\r\n" not in data and len(data) < 65536:
-            chunk = await asyncio.wait_for(reader.read(8192), timeout)
-            if not chunk:
-                return None
-            data += chunk
-        body = len(data) - data.index(b"\r\n\r\n") - 4
-        t0 = time.perf_counter()
-        deadline = t0 + 8.0
-        while time.perf_counter() < deadline:
-            try:
-                chunk = await asyncio.wait_for(reader.read(65536), max(0.5, deadline - time.perf_counter()))
-            except asyncio.TimeoutError:
-                break
-            if not chunk:
-                break
-            body += len(chunk)
-        elapsed = max(time.perf_counter() - t0, 0.001)
-        if body < 50_000:
-            return None
-        return round(body * 8 / elapsed / 1e6, 2)
-    finally:
-        if writer is not None:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
-        else:
-            _close_sock(sock)
-
-
 def _score(r: dict) -> int:
     """امتیاز ۰..۱۰۰: تاخیر ۳۵ | پایداری(loss+jitter) ۲۵ | TLS ۱۵ | جغرافیا ۱۰ | سرعت ۱۵"""
     if not r.get("ok"):
@@ -716,10 +609,10 @@ def _blank_result(c: dict) -> dict:
 
 
 async def probe_candidate(
-    c: dict, *, samples: int = 3, check_tls: bool = True, check_speed: bool = False,
-    tcp_timeout: float = SCAN_TCP_TIMEOUT, probe_timeout: float = SCAN_PROBE_TIMEOUT,
+    c: dict, *, samples: int = 3, check_tls: bool = False, check_speed: bool = False,
+    tcp_timeout: float = TCP_PING_TIMEOUT, probe_timeout: float = PROBE_TIMEOUT,
 ) -> dict:
-    """تست کامل یک مسیر. c = {scheme(socks5|socks4|http|auto), host, port, username, password}"""
+    """تست ساده یک مسیر (پینگ/پایداری)."""
     r = _blank_result(c)
     samples = max(1, min(5, int(samples)))
 
@@ -729,7 +622,6 @@ async def probe_candidate(
         r.update(status="dead", message=tcp_msg or _STATUS_TEXT["dead"])
         return r
 
-    # ۱) تشخیص پروتکل + اولین نمونه‌ی پینگ
     schemes = ["socks5", "http", "socks4"] if c["scheme"] == "auto" else [c["scheme"]]
     working, lat, kinds = None, [], []
     for sc in schemes:
@@ -750,7 +642,6 @@ async def probe_candidate(
     r["scheme"] = working["scheme"]
     r["key"] = f"{r['scheme']}://{r['host']}:{r['port']}"
 
-    # ۲) نمونه‌های بعدی پینگ → avg / jitter / loss
     fails = 0
     for _ in range(samples - 1):
         await asyncio.sleep(0.04)
@@ -766,52 +657,12 @@ async def probe_candidate(
     r["jitter"] = round(sum(abs(a - b) for a, b in zip(lat, lat[1:])) / (len(lat) - 1), 1) if len(lat) > 1 else 0.0
     r["loss"] = round(fails / samples * 100, 1)
 
-    # ۳) جغرافیا + TLS موازی
-    tasks = [_geo_probe(working, probe_timeout)]
-    if check_tls:
-        tasks.append(_tls_check(working, probe_timeout))
-    out = await asyncio.gather(*tasks, return_exceptions=True)
-    geo = out[0] if not isinstance(out[0], BaseException) else None
-    if geo:
-        cc_ = geo.get("country_code", "")
-        r.update(
-            exit_ip=geo["exit_ip"], country=geo["country"] or cc_, country_code=cc_,
-            flag=_flag_from_country_code(cc_) if cc_ else "🏳️", city=geo["city"], isp=geo["isp"],
-            asn=geo["asn"], hosting=geo["hosting"], geo_source="exit",
-        )
-    if check_tls and len(out) > 1 and not isinstance(out[1], BaseException):
-        r["tls_state"] = out[1][0]
-
-    # ۴) سرعت (اختیاری)
-    if check_speed:
-        try:
-            r["speed_mbps"] = await _speed_test(working, probe_timeout + 4)
-        except Exception:
-            r["speed_mbps"] = None
-
     r["ok"] = True
-    r["status"] = "risky" if r["tls_state"] == "intercepted" else "ok"
+    r["status"] = "ok"
     r["score"] = _score(r)
     r["grade"] = _grade(r["score"], True)
-    bits = [f"{r['scheme'].upper()} سالم", f"{round(r['ping_ms'])}ms"]
-    if r["exit_ip"]:
-        bits.append(f"IP خروجی {r['exit_ip']}")
-    if r["tls_state"] == "intercepted":
-        bits.append("⚠ رهگیری TLS (ناامن)")
-    elif r["tls_state"] == "blocked":
-        bits.append("پورت ۴۴۳ مسدود")
-    r["message"] = " · ".join(bits)
+    r["message"] = f"{r['scheme'].upper()} سالم · {round(r['ping_ms'])}ms"
     return r
-
-
-async def _probe_via_socks(route: dict, timeout: float = PROBE_TIMEOUT) -> dict:
-    """سازگاری با نسخه‌ی قبل: {connect_ms, geo(ip-api style)}."""
-    t0 = time.perf_counter()
-    sock = await _tunnel(route, PROBE_ENDPOINTS[0][0], 80, timeout)
-    connect_ms = round((time.perf_counter() - t0) * 1000, 1)
-    code, body = await _http_get(sock, PROBE_ENDPOINTS[0][0], PROBE_ENDPOINTS[0][2], timeout)
-    data = _json_from_body(body) if code == 200 else None
-    return {"connect_ms": connect_ms, "geo": data if data and data.get("status") == "success" else None}
 
 
 async def _geo_lookup_host(host: str) -> dict | None:
@@ -863,8 +714,8 @@ def _apply_result(record: dict, r: dict) -> dict:
     return record
 
 
-async def test_route(route_id: str, *, samples: int = 3, check_tls: bool = True, check_speed: bool = False) -> dict:
-    """تست عمیق یک مسیر ذخیره‌شده؛ نتیجه در استور ذخیره می‌شه."""
+async def test_route(route_id: str, *, samples: int = 3) -> dict:
+    """تست یک مسیر ذخیره‌شده؛ نتیجه در استور ذخیره می‌شه."""
     route = ROUTES.get(route_id)
     if not route:
         raise ValueError("مسیر پیدا نشد")
@@ -872,10 +723,7 @@ async def test_route(route_id: str, *, samples: int = 3, check_tls: bool = True,
         "scheme": _norm_scheme(route.get("scheme") or "socks5"), "host": route["host"], "port": int(route["port"]),
         "username": route.get("username", ""), "password": route.get("password", ""),
     }
-    r = await probe_candidate(
-        cand, samples=samples, check_tls=check_tls, check_speed=check_speed,
-        tcp_timeout=TCP_PING_TIMEOUT, probe_timeout=PROBE_TIMEOUT,
-    )
+    r = await probe_candidate(cand, samples=samples, tcp_timeout=TCP_PING_TIMEOUT, probe_timeout=PROBE_TIMEOUT)
     if r["ok"] and not r["country_code"]:
         geo = await _geo_lookup_host(route["host"])
         if geo:
@@ -948,168 +796,6 @@ async def open_target_connection(link: dict | None, address: str, port: int, tim
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Job manager — اسکن زنده با polling
-# ══════════════════════════════════════════════════════════════════════════════
-SCAN_JOBS: dict = {}
-
-
-def _purge_jobs():
-    now = time.time()
-    for jid in [j for j, v in SCAN_JOBS.items() if v["state"] != "running" and now - v.get("finished_at", now) > SCAN_JOB_TTL]:
-        SCAN_JOBS.pop(jid, None)
-    done = sorted((v for v in SCAN_JOBS.values() if v["state"] != "running"), key=lambda v: v.get("finished_at", 0))
-    for v in done[:-6]:
-        SCAN_JOBS.pop(v["id"], None)
-
-
-def _active_jobs() -> int:
-    return sum(1 for v in SCAN_JOBS.values() if v["state"] == "running")
-
-
-def _job_opts(body: dict) -> dict:
-    return {
-        "samples": max(1, min(5, safe_int(body.get("samples", 3), minimum=1, maximum=5))),
-        "tls": bool(body.get("tls", True)),
-        "speed": bool(body.get("speed", False)),
-        "concurrency": max(5, min(SCAN_MAX_CONCURRENCY, safe_int(body.get("concurrency", SCAN_DEFAULT_CONCURRENCY), minimum=5, maximum=SCAN_MAX_CONCURRENCY))),
-        "timeout": max(2.0, min(15.0, float(body.get("timeout", SCAN_PROBE_TIMEOUT) or SCAN_PROBE_TIMEOUT))),
-    }
-
-
-async def _run_job(job: dict, candidates: list, opts: dict):
-    sem = asyncio.Semaphore(opts["concurrency"])
-
-    async def one(c: dict):
-        async with sem:
-            if job["cancel"]:
-                return
-            try:
-                r = await asyncio.wait_for(
-                    probe_candidate(
-                        c, samples=opts["samples"], check_tls=opts["tls"], check_speed=opts["speed"],
-                        tcp_timeout=min(opts["timeout"], 5.0), probe_timeout=opts["timeout"],
-                    ),
-                    timeout=SCAN_CAND_HARD_CAP,
-                )
-            except asyncio.CancelledError:
-                raise
-            except asyncio.TimeoutError:
-                r = _blank_result(c)
-                r.update(status="timeout", message=_STATUS_TEXT["timeout"])
-            except Exception as exc:
-                r = _blank_result(c)
-                r.update(status="error", message=f"{_STATUS_TEXT['error']}: {type(exc).__name__}")
-            if c.get("route_id"):
-                r["route_id"] = c["route_id"]
-            r["i"] = len(job["results"])
-            job["results"].append(r)
-            job["done"] += 1
-            if r["ok"]:
-                job["working"] += 1
-            if r["status"] == "risky":
-                job["risky"] += 1
-
-    job["tasks"] = [asyncio.create_task(one(c)) for c in candidates]
-    try:
-        await asyncio.gather(*job["tasks"], return_exceptions=True)
-    finally:
-        if job["mode"] == "saved":
-            for r in job["results"]:
-                pid = r.get("route_id")
-                if pid and pid in ROUTES:
-                    _apply_result(ROUTES[pid], r)
-                    if r["ok"]:
-                        _BREAKER.pop(pid, None)
-            try:
-                await save_routes()
-            except Exception as exc:
-                logger.warning(f"saving re-tested routes failed: {exc}")
-        job["state"] = "cancelled" if job["cancel"] else "done"
-        job["finished_at"] = time.time()
-        job.pop("tasks", None)
-        log_activity(
-            "network",
-            f"اسکن مسیر ({'لغو شد' if job['cancel'] else 'تمام شد'}): {job['working']} سالم از {job['done']} بررسی‌شده",
-            "ok" if job["working"] else "warn",
-        )
-
-
-def _start_job(mode: str, candidates: list, opts: dict, extra: dict | None = None) -> dict:
-    job = {
-        "id": secrets.token_urlsafe(9), "mode": mode, "state": "running", "cancel": False,
-        "total": len(candidates), "done": 0, "working": 0, "risky": 0, "results": [],
-        "opts": opts, "started_at": time.time(), "finished_at": None, **(extra or {}),
-    }
-    SCAN_JOBS[job["id"]] = job
-    job["runner"] = asyncio.create_task(_run_job(job, candidates, opts))
-    return job
-
-
-def _public_result(r: dict) -> dict:
-    d = dict(r)
-    d["has_auth"] = bool(d.get("username"))
-    d.pop("password", None)
-    return d
-
-
-async def _fetch_list(url: str) -> str:
-    """دانلود لیست از URL ادمین — با بررسی SSRF روی هر redirect و سقف حجم."""
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-        for _ in range(4):
-            u = urlparse(url)
-            if u.scheme not in ("http", "https") or not u.hostname:
-                raise HTTPException(status_code=400, detail="آدرس لیست باید با http:// یا https:// شروع بشه")
-            if await _host_is_blocked(u.hostname):
-                raise HTTPException(status_code=400, detail="آدرس داخلی/لوکال مجاز نیست")
-            async with client.stream("GET", url) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                    url = urljoin(url, resp.headers["location"])
-                    continue
-                if resp.status_code >= 400:
-                    raise HTTPException(status_code=400, detail=f"سرور لیست پاسخ {resp.status_code} داد")
-                chunks, size = [], 0
-                async for chunk in resp.aiter_bytes():
-                    chunks.append(chunk)
-                    size += len(chunk)
-                    if size >= SCAN_URL_MAX_BYTES:
-                        break
-                return b"".join(chunks)[:SCAN_URL_MAX_BYTES].decode("utf-8", errors="ignore")
-    raise HTTPException(status_code=400, detail="تعداد redirect بیش از حد مجاز است")
-
-
-async def _collect_candidates(body: dict, default_scheme: str, cap: int):
-    source = str(body.get("source") or "text").strip().lower()
-    raw_text = str(body.get("text") or "")[:SCAN_MAX_TEXT_BYTES]
-    if source == "url":
-        url = str(body.get("url") or "").strip()
-        try:
-            raw_text = await _fetch_list(url)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"دریافت لیست ناموفق بود: {type(exc).__name__}: {str(exc)[:150]}")
-    cands, seen, blocked, truncated = [], set(), 0, False
-    for line in raw_text.replace("\r", "\n").replace(",", "\n").split("\n"):
-        c = parse_candidate(line, default_scheme)
-        if not c:
-            continue
-        key = (c["host"], c["port"])
-        if key in seen:
-            continue
-        seen.add(key)
-        if await _host_is_blocked(c["host"]):
-            blocked += 1
-            continue
-        if len(cands) >= cap:
-            truncated = True
-            break
-        cands.append(c)
-    return cands, blocked, truncated
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# API
-# ══════════════════════════════════════════════════════════════════════════════
 router = APIRouter()
 
 
@@ -1142,8 +828,7 @@ async def api_list_routes(_=Depends(require_auth)):
         st = _BREAKER.get(p["id"])
         d["breaker_open"] = bool(st and st[1] > time.monotonic())
         out.append(d)
-    return {"ok": True, "routes": out, "fallback_direct": FALLBACK_DIRECT,
-            "scan_limits": {"max_candidates": SCAN_JOB_MAX_CANDIDATES, "max_concurrency": SCAN_MAX_CONCURRENCY}}
+    return {"ok": True, "routes": out, "fallback_direct": FALLBACK_DIRECT}
 
 
 @router.post("/api/routes")
@@ -1180,10 +865,17 @@ async def api_delete_route(route_id: str, _=Depends(require_owner)):
     return {"ok": True, "detached": detached}
 
 
+_LAST_TEST: dict = {}
+
+
 @router.post("/api/routes/{route_id}/test")
 async def api_test_route(route_id: str, _=Depends(require_owner)):
     if route_id not in ROUTES:
         raise HTTPException(status_code=404, detail="مسیر پیدا نشد")
+    now = time.monotonic()
+    if now - _LAST_TEST.get(route_id, 0.0) < 5.0:
+        raise HTTPException(status_code=429, detail="هر ۵ ثانیه یک‌بار تست کن")
+    _LAST_TEST[route_id] = now
     try:
         result = await test_route(route_id)
     except ValueError as exc:
@@ -1192,172 +884,6 @@ async def api_test_route(route_id: str, _=Depends(require_owner)):
 
 
 # ---------- اسکنر زنده (Job) ----------
-
-@router.post("/api/routes/scan/start")
-async def api_scan_start(request: Request, _=Depends(require_owner)):
-    """شروع اسکن زنده. body: {source: text|url, text|url, protocol: socks5|socks4|http|auto,
-    samples:1-5, tls:bool, speed:bool, concurrency, timeout}"""
-    body = await _json_body(request)
-    _purge_jobs()
-    if _active_jobs() >= SCAN_MAX_ACTIVE_JOBS:
-        raise HTTPException(status_code=429, detail="یک اسکن دیگر در حال اجراست؛ صبر کن تمام شود یا لغوش کن")
-    proto = str(body.get("protocol") or "socks5").strip().lower()
-    proto = "auto" if proto == "auto" else _norm_scheme(proto)
-    cands, blocked, truncated = await _collect_candidates(body, proto, SCAN_JOB_MAX_CANDIDATES)
-    if not cands:
-        detail = "هیچ مسیر معتبری در ورودی پیدا نشد (فرمت: host:port یا host:port:user:pass یا scheme://user:pass@host:port)"
-        if blocked:
-            detail += f" — {blocked} آدرس داخلی/لوکال بلاک شد"
-        raise HTTPException(status_code=400, detail=detail)
-    job = _start_job("scan", cands, _job_opts(body), {"blocked": blocked, "truncated": truncated})
-    return {"ok": True, "job_id": job["id"], "total": job["total"], "blocked": blocked, "truncated": truncated}
-
-
-@router.post("/api/routes/scan/saved")
-async def api_scan_saved(request: Request, _=Depends(require_owner)):
-    """تست دوباره‌ی مسیر‌های ذخیره‌شده (همه یا ids) با همین موتور؛ نتیجه روی رکوردها ذخیره می‌شه."""
-    body = await _json_body(request)
-    _purge_jobs()
-    if _active_jobs() >= SCAN_MAX_ACTIVE_JOBS:
-        raise HTTPException(status_code=429, detail="یک اسکن دیگر در حال اجراست")
-    ids = body.get("ids")
-    pool = [ROUTES[i] for i in ids if i in ROUTES] if isinstance(ids, list) else list(ROUTES.values())
-    if not pool:
-        raise HTTPException(status_code=400, detail="مسیر‌ای برای تست وجود ندارد")
-    cands = [{
-        "scheme": _norm_scheme(p.get("scheme") or "socks5"), "host": p["host"], "port": int(p["port"]),
-        "username": p.get("username", ""), "password": p.get("password", ""), "route_id": p["id"],
-    } for p in pool]
-    job = _start_job("saved", cands, _job_opts(body))
-    return {"ok": True, "job_id": job["id"], "total": job["total"]}
-
-
-@router.get("/api/routes/scan/{job_id}")
-async def api_scan_status(job_id: str, since: int = 0, _=Depends(require_owner)):
-    job = SCAN_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="اسکن پیدا نشد (ممکن است منقضی شده باشد)")
-    since = max(0, int(since))
-    new = [_public_result(r) for r in job["results"][since:since + 400]]
-    elapsed = (job["finished_at"] or time.time()) - job["started_at"]
-    return {
-        "ok": True, "job_id": job_id, "mode": job["mode"], "state": job["state"],
-        "total": job["total"], "done": job["done"], "working": job["working"], "risky": job["risky"],
-        "elapsed": round(elapsed, 1), "blocked": job.get("blocked", 0), "truncated": job.get("truncated", False),
-        "next": since + len(new), "results": new,
-    }
-
-
-@router.post("/api/routes/scan/{job_id}/cancel")
-async def api_scan_cancel(job_id: str, _=Depends(require_owner)):
-    job = SCAN_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="اسکن پیدا نشد")
-    if job["state"] == "running":
-        job["cancel"] = True
-        for t in list(job.get("tasks") or []):
-            t.cancel()
-    return {"ok": True}
-
-
-def _select_results(job: dict, body: dict) -> list:
-    idx = body.get("indexes")
-    include_risky = bool(body.get("include_risky", False))
-    min_score = max(0, min(100, safe_int(body.get("min_score", 0), minimum=0, maximum=100)))
-    res = job["results"]
-    if isinstance(idx, list):
-        picked = [res[i] for i in idx if isinstance(i, int) and 0 <= i < len(res)]
-        picked = [r for r in picked if r["ok"]]
-    else:
-        picked = [r for r in res if r["ok"] and (include_risky or r["status"] == "ok") and r["score"] >= min_score]
-    return sorted(picked, key=lambda r: (-r["score"], r["ping_ms"] if r["ping_ms"] is not None else 1e9))
-
-
-def _auto_name(r: dict) -> str:
-    base = r.get("country") or r["host"]
-    return (f"{base} · {r['city']}" if r.get("city") else base)[:80]
-
-
-@router.post("/api/routes/scan/{job_id}/import")
-async def api_scan_import(job_id: str, request: Request, _=Depends(require_owner)):
-    """افزودن نتیجه‌های اسکن به لیست مسیر‌ها — مشخصات ورود (پسورد) سمت سرور می‌مونه.
-    body: {indexes?: [int]} یا فیلتر {min_score, include_risky, limit}"""
-    body = await _json_body(request)
-    job = SCAN_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="اسکن پیدا نشد")
-    if job["mode"] != "scan":
-        raise HTTPException(status_code=400, detail="این اسکن مربوط به مسیر‌های ذخیره‌شده است")
-    limit = max(1, min(200, safe_int(body.get("limit", 100), minimum=1, maximum=200)))
-    picked = _select_results(job, body)[:limit]
-    if not picked:
-        raise HTTPException(status_code=400, detail="موردی با این شرایط پیدا نشد")
-    existing = {(p["host"], p["port"]) for p in ROUTES.values()}
-    added, skipped = [], 0
-    for r in picked:
-        if len(ROUTES) >= MAX_ROUTES:
-            break
-        if (r["host"], r["port"]) in existing:
-            skipped += 1
-            continue
-        pid = secrets.token_urlsafe(8)
-        rec = _build_record(pid, {
-            "name": _auto_name(r), "host": r["host"], "port": r["port"], "scheme": r["scheme"],
-            "username": r.get("username", ""), "password": r.get("password", ""),
-        }, {})
-        _apply_result(rec, r)
-        ROUTES[pid] = rec
-        existing.add((r["host"], r["port"]))
-        added.append(pid)
-    if added:
-        await save_routes()
-        log_activity("network", f"{len(added)} مسیر از اسکن اضافه شد" + (f" ({skipped} تکراری رد شد)" if skipped else ""), "ok")
-    return {"ok": True, "added": len(added), "skipped": skipped, "routes": [_public(ROUTES[i]) for i in added]}
-
-
-@router.post("/api/routes/scan/{job_id}/export")
-async def api_scan_export(job_id: str, request: Request, _=Depends(require_owner)):
-    """لیست متنی سالم‌ها (scheme://user:pass@host:port) برای کپی. POST است تا پسورد در URL/لاگ نیاید."""
-    body = await _json_body(request)
-    job = SCAN_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="اسکن پیدا نشد")
-    lines = []
-    for r in _select_results(job, body):
-        cred = f"{quote(r['username'], safe='')}:{quote(r['password'], safe='')}@" if r.get("username") else ""
-        lines.append(f"{r['scheme']}://{cred}{r['host']}:{r['port']}")
-    return {"ok": True, "count": len(lines), "lines": lines}
-
-
-# ---------- سازگاری با نسخه‌ی قبل ----------
-
-@router.post("/api/routes/scan")
-async def api_scan_routes(request: Request, _=Depends(require_owner)):
-    """نسخه‌ی همزمان و قدیمی (حداکثر ۶۰ کاندید). پیشنهاد: از /api/routes/scan/start استفاده کن."""
-    body = await _json_body(request)
-    cands, _blocked, truncated = await _collect_candidates(body, "socks5", SCAN_MAX_CANDIDATES)
-    if not cands:
-        raise HTTPException(status_code=400, detail="هیچ مسیر معتبری در ورودی پیدا نشد (فرمت: host:port یا host:port:user:pass)")
-    sem = asyncio.Semaphore(SCAN_CONCURRENCY)
-
-    async def _bounded(c):
-        async with sem:
-            try:
-                return await asyncio.wait_for(
-                    probe_candidate(c, samples=1, check_tls=False, tcp_timeout=SCAN_TCP_TIMEOUT, probe_timeout=SCAN_PROBE_TIMEOUT),
-                    timeout=SCAN_CAND_HARD_CAP,
-                )
-            except Exception as exc:
-                r = _blank_result(c)
-                r.update(status="error", message=f"{_STATUS_TEXT['error']}: {type(exc).__name__}")
-                return r
-
-    results = await asyncio.gather(*(_bounded(c) for c in cands))
-    results = sorted(results, key=lambda r: (not r["ok"], r["ping_ms"] if r["ping_ms"] is not None else 999999))
-    working = sum(1 for r in results if r["ok"])
-    log_activity("network", f"اسکن مسیر: {working} از {len(results)} مورد سالم بود", "ok" if working else "warn")
-    return {"ok": True, "scanned": len(results), "working": working, "truncated": truncated, "results": results}
-
 
 @router.post("/api/routes/bulk")
 async def api_bulk_add_routes(request: Request, _=Depends(require_owner)):

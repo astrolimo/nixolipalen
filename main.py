@@ -91,7 +91,7 @@ def get_channel_url() -> str:
 SUPPORT_URL = ""
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
@@ -141,15 +141,6 @@ DATA_DIR.mkdir(
 # (تشخیص خودکار کاتا فقط برای هاست‌های بدون SSL بود و پشت Edge شیپر می‌توانست کانفیگ بدون TLS بسازد)
 os.environ.setdefault("VW_TLS", "1")
 os.environ.setdefault("VW_FORCE_PORT", "443")
-
-# Railway دیسک دائمی ندارد: اگر DATABASE_URL ست باشد، فایل‌ها از Postgres برمی‌گردند
-# (باید قبل از لود شدن بقیه‌ی ماژول‌هایی که از DATA_DIR می‌خوانند اجرا شود)
-try:
-    import persist_db
-    persist_db.restore_sync(DATA_DIR)
-except Exception as _persist_exc:  # noqa: BLE001
-    persist_db = None
-    print(f"[persist] disabled: {_persist_exc}", flush=True)
 
 DATA_FILE = DATA_DIR / "nexora_state.json"
 SECRET_FILE = DATA_DIR / "nexora_secret.key"
@@ -333,7 +324,6 @@ http_client: httpx.AsyncClient | None = None
 
 PROTOCOLS = (
     "vless-ws",
-    "vless-tcp",
     "xhttp-packet-up",
     "xhttp-stream-up",
     "xhttp-stream-one",
@@ -346,9 +336,8 @@ PROTOCOLS = (
 REAL_TRANSPORT_PROTOCOLS = {
     "vless-ws", "xhttp-packet-up", "xhttp-stream-up",
 }
-# vless-tcp هم واقعی و پیاده‌سازی‌شده‌ست ولی روی یک پورت TCP خام و جداگانه
-# (به‌صورت پیش‌فرض 6543، قابل تغییر با TCP_LISTEN_PORT) — نه پورت HTTP اصلی.
-REAL_RAW_TCP_PROTOCOLS = {"vless-tcp"}
+# No raw TCP listener: every protocol is served on the main HTTPS/WebSocket port.
+REAL_RAW_TCP_PROTOCOLS = set()
 # همه‌ی پروتکل‌های دمو/غیرفعال از پنل حذف شده‌اند — هر چیزی که در PROTOCOLS باشد واقعاً کار می‌کند.
 NON_FUNCTIONAL_DEMO_PROTOCOLS = {"vmess-ws", "trojan-ws"}
 
@@ -1098,14 +1087,6 @@ def get_scheme() -> str:
     if ctx:
         return ctx[0]
     return CONFIG.get("last_public_scheme") or "https"
-
-
-def _tcp_listen_port_snapshot() -> int:
-    try:
-        import stream_raw
-        return stream_raw.TCP_LISTEN_PORT
-    except Exception:
-        return int(os.environ.get("TCP_LISTEN_PORT", "6543"))
 
 
 def _bot_settings_snapshot() -> dict:
@@ -3160,10 +3141,8 @@ async def usage_history_loop():
 
 # ---- Nexora v18: Telegram route + operator presets ----
 try:
-    import tg_mux as _tg_mux
     import operators as _operators
     _operators.register(app, require_auth, DATA_DIR)
-    _tg_mux.register(app, require_auth, DATA_DIR, logger)
     from ui_assets import HERO_JPG as _HERO_JPG
     from fastapi.responses import Response as _Resp
 
@@ -3217,11 +3196,6 @@ async def startup():
         )
     except Exception as exc:
         logger.warning("Keep-alive not started: %s", exc)
-    try:
-        if persist_db:
-            persist_db.start_background()
-    except Exception as exc:
-        logger.warning("DB persistence not started: %s", exc)
 
     await ensure_default_categories()
     await ensure_default_link()
@@ -3248,11 +3222,6 @@ async def startup():
         DATA_DIR,
     )
 
-    try:
-        import stream_raw
-        await stream_raw.start_stream_raw(app_logger=logger)
-    except Exception as exc:
-        logger.warning("VLESS-TCP relay startup skipped: %s", exc)
 
 
 @app.on_event("shutdown")
@@ -3277,20 +3246,8 @@ async def shutdown():
             pass
         KEEPALIVE_TASK = None
 
-    try:
-        if persist_db:
-            await asyncio.get_running_loop().run_in_executor(None, persist_db.stop_and_flush)
-    except Exception:
-        pass
-
     if http_client:
         await http_client.aclose()
-
-    try:
-        import stream_raw
-        await stream_raw.stop_stream_raw()
-    except Exception:
-        pass
 
 
 # ============================================================
@@ -4057,41 +4014,6 @@ async def railway_network_info(_=Depends(require_auth)):
         "tcp_application_port": safe_int(os.environ.get("RAILWAY_TCP_APPLICATION_PORT", "0"), minimum=0, maximum=65535),
         "app_port": safe_int(os.environ.get("PORT", "0"), minimum=0, maximum=65535),
     }
-
-
-@app.post("/api/network/tcp-ping")
-async def tcp_ping(request: Request, _=Depends(require_auth)):
-    """Server-side TCP connectivity test for an address/port entered in the builder."""
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="اطلاعات تست اتصال معتبر نیست.")
-    host = str(body.get("host") or body.get("address") or "").strip()
-    port = safe_int(body.get("port", 0), minimum=1, maximum=65535)
-    timeout = min(max(float(body.get("timeout", 4.0) or 4.0), 0.5), 8.0)
-    if not host:
-        raise HTTPException(status_code=400, detail="آدرس سرور را وارد کنید.")
-    if not port:
-        raise HTTPException(status_code=400, detail="پورت باید بین 1 تا 65535 باشد.")
-    started = time.perf_counter()
-    try:
-        infos = await asyncio.get_running_loop().run_in_executor(None, lambda: __import__('socket').getaddrinfo(host, port, type=__import__('socket').SOCK_STREAM))
-        resolved = []
-        for info in infos:
-            addr = info[4][0]
-            if addr not in resolved:
-                resolved.append(addr)
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
-        return {"ok": True, "host": host, "port": port, "latency_ms": round((time.perf_counter()-started)*1000, 1), "resolved": resolved[:6], "message": "اتصال TCP برقرار شد."}
-    except asyncio.TimeoutError:
-        return {"ok": False, "host": host, "port": port, "latency_ms": round((time.perf_counter()-started)*1000, 1), "message": "Timeout: سرور در زمان تعیین‌شده پاسخ نداد."}
-    except Exception as exc:
-        return {"ok": False, "host": host, "port": port, "latency_ms": round((time.perf_counter()-started)*1000, 1), "message": f"اتصال ناموفق: {type(exc).__name__}: {str(exc)[:180]}"}
 
 
 # ═══════════════ Telegram Mini App (روی آدرس خود پنل: /app) ═══════════════
@@ -8229,14 +8151,14 @@ try:
     try:
         from extras import router as extras_router
         app.include_router(extras_router)
-        logger.info("Extras (GitHub scanner / APK) loaded.")
+        logger.info("Extras (APK) loaded.")
     except Exception as _exc:
         logger.warning("Extras module unavailable: %s", _exc)
 
     try:
         from vps import router as vps_router
         app.include_router(vps_router)
-        logger.info("VPS servers + port scanner loaded.")
+        logger.info("VPS servers loaded.")
     except Exception as _exc:
         logger.warning("VPS module unavailable: %s", _exc)
 
@@ -8903,7 +8825,6 @@ async def api_get_settings(request: Request, token=Depends(require_owner)):
         "effective_scheme": get_scheme(),
         "tcp_public_host": CONFIG.get("tcp_public_host", ""),
         "tcp_public_port": CONFIG.get("tcp_public_port", ""),
-        "tcp_listen_port": _tcp_listen_port_snapshot(),
         "bot_token": bot_cfg.get("bot_token", ""),
         "bot_admin_ids": bot_cfg.get("admin_ids", ""),
         "bot_running": bot_cfg.get("running", False),

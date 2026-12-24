@@ -33,7 +33,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(ROOT, ".deploy_state.json")
 BACKEND_DIR = os.path.join(ROOT, ".deploy", "backend")
-SECRET_PREFIXES = ("ADMIN_PASSWORD", "SECRET_KEY", "BACKEND_ID", "DATABASE_URL")
+SECRET_PREFIXES = ("ADMIN_PASSWORD", "SECRET_KEY", "BACKEND_ID")
 PROXY_CANDIDATES = (None, "http://127.0.0.1:10808", "http://127.0.0.1:10809", "http://127.0.0.1:7890")
 
 
@@ -112,14 +112,6 @@ def ensure_env_file(role, state, allow_pending=False):
                 raise DeployError("backend needs the panel URL: run `python deploy.py panel` first, "
                                   "or pass --panel-url https://your-panel")
 
-    if not str(vals.get("DATABASE_URL", "")).startswith("postgres"):
-        uri = neon_connection_string()
-        if uri:
-            put("DATABASE_URL", uri)
-        else:
-            log("warning: no DATABASE_URL - running without Postgres "
-                "(links/backends are lost whenever the host redeploys).")
-            put("DATABASE_URL", "")
 
     if changed:
         open(path, "w", encoding="utf-8").write(text)
@@ -129,21 +121,6 @@ def ensure_env_file(role, state, allow_pending=False):
     if bad:
         raise DeployError("still placeholders in " + os.path.basename(path) + ": " + ", ".join(bad))
     return read_env(path)
-
-
-def neon_connection_string():
-    exe = shutil.which("neon")
-    if not exe:
-        return None
-    try:
-        p = subprocess.run(_exe_argv(["neon", "connection-string"]), cwd=ROOT,
-                           capture_output=True, text=True, timeout=60)
-    except Exception:
-        return None
-    for tok in (p.stdout or "").split():
-        if tok.startswith("postgres"):
-            return tok
-    return None
 
 
 # ---------------------------------------------------------------- processes
@@ -162,7 +139,7 @@ def argv0_key(shim):
 def _exe_argv(argv):
     exe = shutil.which(argv[0]) or argv[0]
     if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-        # cmd.exe would re-parse values like DATABASE_URL=…?sslmode=require&… and split at &
+        # cmd.exe would re-parse values containing & and split the command
         real = _real_exe(exe)
         if real:
             return [real, *argv[1:]]
@@ -438,7 +415,7 @@ def upload(dirpath, env, source=None, service="", secrets_list=()):
         # fallback: copy the source into the linked dir (minus secrets) and upload from there
         log("direct upload failed, copying code next to the link instead ...")
         for name in os.listdir(source):
-            if name in (".deploy", ".neon", ".git", ".gitignore") or name.startswith("deploy."):
+            if name in (".deploy", ".git", ".gitignore") or name.startswith("deploy."):
                 continue
             s = os.path.join(source, name)
             d = os.path.join(dirpath, name)
@@ -686,7 +663,7 @@ def do_init(state):
     for role in ("panel", "backend"):
         items = ensure_env_file(role, state, allow_pending=True)
         log(f"{role}: deploy.{role}.env ready ({len(items)} keys)")
-    log("fill DATABASE_URL (or leave it empty) and run: python deploy.py")
+    log("review the env files if you want, then run: python deploy.py")
 
 
 def do_status(state):

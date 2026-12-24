@@ -60,7 +60,6 @@ FINGERPRINTS = {
         "content-type": "application/grpc",
         "cache-control": "no-cache, no-store",
         "x-accel-buffering": "no",
-        "server": "cloudflare",
     },
     "plain": {
         "content-type": "application/octet-stream",
@@ -176,6 +175,9 @@ def _req_client_ip(request: Request) -> str:
 
 async def _open_tcp_from_header(first_chunk: bytes, link: dict | None = None):
     command, address, port, payload = await parse_vless_header(first_chunk)
+    if command != 1:
+        # UDP/QUIC is not relayed: answer at once so the client falls back to TCP.
+        raise HTTPException(status_code=400, detail="udp not supported")
     reader, writer = await open_target_connection(link, address, port, timeout=TCP_CONNECT_TIMEOUT)
     _tune_socket(writer)
     if payload:

@@ -22,12 +22,5 @@ if __name__ == "__main__":
         access_log=False,
     )
     config.load()
-    if ROLE != "backend":
-        try:
-            import tg_mux
-            if tg_mux.attach_mux(app, config):
-                print("tg-route: single-port mux enabled")
-        except Exception as exc:
-            print("tg-route mux skipped:", exc)
     print(f"Nexora {ROLE} starting on 0.0.0.0:{port}")
     uvicorn.Server(config).run()

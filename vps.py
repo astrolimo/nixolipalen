@@ -23,9 +23,7 @@ import extras as ex
 router = APIRouter()
 
 MAX_SERVERS = 30
-MAX_SCAN_PORTS = 1024
-SCAN_CONCURRENCY = 150
-SCAN_TIMEOUT = 1.6
+PORT_CHECK_TIMEOUT = 1.6
 ALLOW_PRIVATE = os.environ.get("VPS_ALLOW_PRIVATE_SCAN", "").strip() in ("1", "true", "yes")
 
 # پورت‌های رایج (وب، پنل‌ها، پورت‌های مجاز کلودفلر، مسیر و ...)
@@ -43,9 +41,6 @@ SERVICES = {
     51820: "WireGuard (UDP)",
 }
 
-_SCAN_LOCK = asyncio.Lock()
-_SCAN_LOG: dict = {}      # شناسه‌ی کاربر -> زمان‌های اسکن‌های اخیر
-
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -56,36 +51,6 @@ def _valid_host(h: str) -> bool:
     if not re.match(r"^[A-Za-z0-9.:-]{3,253}$", h) or ".." in h:
         return False
     return True
-
-
-def _parse_ports(spec) -> list:
-    """«common» | «top» | «1-1024» | «80,443,8000-8100» → لیست مرتب بدون تکرار (حداکثر MAX_SCAN_PORTS)."""
-    if isinstance(spec, list):
-        spec = ",".join(str(x) for x in spec)
-    spec = str(spec or "common").strip().lower()
-    if spec in ("", "common", "top"):
-        return sorted(set(COMMON_PORTS))
-    out = set()
-    for part in re.split(r"[,\s،]+", spec):
-        if not part:
-            continue
-        m = re.match(r"^(\d{1,5})(?:-(\d{1,5}))?$", part)
-        if not m:
-            raise HTTPException(status_code=400, detail=f"فرمت پورت نامعتبر: «{part}» — مثال: 80,443,8000-8100")
-        a = int(m.group(1))
-        b = int(m.group(2) or a)
-        if a > b:
-            a, b = b, a
-        if a < 1 or b > 65535:
-            raise HTTPException(status_code=400, detail="پورت باید بین ۱ تا ۶۵۵۳۵ باشد")
-        if len(out) + (b - a + 1) > MAX_SCAN_PORTS + 5000:
-            raise HTTPException(status_code=400, detail=f"حداکثر {MAX_SCAN_PORTS} پورت در هر اسکن")
-        out.update(range(a, b + 1))
-    if not out:
-        raise HTTPException(status_code=400, detail="هیچ پورتی وارد نشده")
-    if len(out) > MAX_SCAN_PORTS:
-        raise HTTPException(status_code=400, detail=f"حداکثر {MAX_SCAN_PORTS} پورت در هر اسکن (الان {len(out)})")
-    return sorted(out)
 
 
 async def _resolve(host: str) -> str:
@@ -111,7 +76,7 @@ async def _resolve(host: str) -> str:
     return ip
 
 
-async def _probe_port(ip: str, port: int, timeout: float = SCAN_TIMEOUT) -> str:
+async def _probe_port(ip: str, port: int, timeout: float = PORT_CHECK_TIMEOUT) -> str:
     """open = سرویسی گوش می‌دهد · closed = به سرور می‌رسد ولی چیزی گوش نمی‌دهد (آزاد و قابل‌استفاده)
     · filtered = بدون پاسخ (فایروال/بلاک)"""
     try:
@@ -143,93 +108,6 @@ async def scan_ports(ip: str, ports: list) -> dict:
     t0 = time.time()
     await asyncio.gather(*[one(p) for p in ports])
     return {"states": res, "seconds": round(time.time() - t0, 1)}
-
-
-def _suggest(states: dict, own_ports: list = None) -> dict:
-    """از روی نتیجه‌ی اسکن بهترین پورت (تکی) و بهترین سه‌تایی (چندپورتی) را پیشنهاد می‌دهد."""
-    own = set(own_ports or [])
-    usable = {p for p, st in states.items() if st == "closed" or (st == "open" and p in own)}
-    order = []
-    for p in PREFERRED:
-        if p in usable and p not in order:
-            order.append(p)
-    for p in sorted(usable):
-        if p not in order and p not in (22, 21, 25, 53, 110, 143, 3306, 3389, 5432, 5900, 6379):
-            order.append(p)
-    single = order[0] if order else None
-    multi = None
-    if len(order) >= 6:
-        multi = dict(zip(("tcp", "grpc", "xhttp", "trojan", "ss", "vmess"), order[:6]))
-    elif len(order) >= 3:
-        multi = {"tcp": order[0], "grpc": order[1], "xhttp": order[2]}
-    return {"single": single, "multi": multi}
-
-
-def _rate_limit(key: str):
-    now = time.time()
-    log = [t for t in _SCAN_LOG.get(key, []) if now - t < 600]
-    if len(log) >= 15:
-        raise HTTPException(status_code=429, detail="تعداد اسکن‌ها زیاد است؛ چند دقیقه بعد دوباره امتحان کن")
-    log.append(now)
-    _SCAN_LOG[key] = log
-
-
-def _client_key(request: Request) -> str:
-    import main as M
-    return request.cookies.get(getattr(M, "SESSION_COOKIE", "session")) or (request.client.host if request.client else "x")
-
-
-@router.post("/api/vps/scan")
-async def api_vps_scan(request: Request, _=Depends(op.require_auth)):
-    import main as M
-    body = await request.json()
-    sid = str(body.get("server_id") or "").strip()
-    sv = None
-    if sid:
-        sv = ex.xs_find_server(sid)
-        if not sv:
-            raise HTTPException(status_code=404, detail="سرور پیدا نشد")
-        host = sv["host"]
-    else:
-        host = str(body.get("host") or "").strip()
-    if not _valid_host(host):
-        raise HTTPException(status_code=400, detail="آدرس سرور (IP یا دامنه) را درست وارد کن")
-    ports = _parse_ports(body.get("ports") or "common")
-    ip = await _resolve(host)
-    _rate_limit(_client_key(request))
-    if _SCAN_LOCK.locked():
-        raise HTTPException(status_code=429, detail="یک اسکن دیگر در حال اجراست؛ کمی صبر کن")
-    async with _SCAN_LOCK:
-        r = await scan_ports(ip, ports)
-    st = r["states"]
-    open_p = sorted(p for p, v in st.items() if v == "open")
-    closed_p = sorted(p for p, v in st.items() if v == "closed")
-    filt_p = sorted(p for p, v in st.items() if v == "filtered")
-    own = list((sv or {}).get("ports", {}).values()) if sv else []
-    sug = _suggest(st, own)
-    n = len(ports)
-    if n >= 8 and len(filt_p) == n:
-        verdict = "هیچ پاسخی نیامد: سرور خاموش است، IP اشتباه است، یا فایروال/دیتاسنتر کل پورت‌ها را بسته. فایروال VPS را بررسی کن."
-    elif n >= 8 and len(closed_p) + len(open_p) == n and not open_p:
-        verdict = "همه‌ی پورت‌ها به سرور می‌رسند و چیزی روی آن‌ها گوش نمی‌دهد (سرور تازه/بدون فایروال). هر پورتی قابل‌استفاده است."
-    elif open_p or closed_p:
-        verdict = f"{len(open_p)} پورت باز (سرویس فعال)، {len(closed_p)} پورت آزاد و قابل‌استفاده، {len(filt_p)} پورت مسدود."
-    else:
-        verdict = "نتیجه‌ی مشخصی به دست نیامد."
-    if sv is not None:
-        sv["last_scan"] = {"at": _now(), "open": open_p[:60], "usable": [p for p in PREFERRED if p in closed_p][:20],
-                           "suggest": sug}
-        try:
-            await M.save_state()
-        except Exception:
-            pass
-    return {
-        "ok": True, "host": host, "ip": ip, "scanned": n, "seconds": r["seconds"],
-        "open": [{"port": p, "service": SERVICES.get(p, "")} for p in open_p],
-        "closed": closed_p, "filtered_count": len(filt_p),
-        "filtered": filt_p[:200], "suggest": sug, "verdict": verdict,
-        "note": "اسکن فقط TCP است؛ WireGuard روی UDP است و با این روش قابل‌سنجش نیست.",
-    }
 
 
 @router.get("/api/vps")
@@ -366,137 +244,3 @@ async def api_vps_check(sid: str, request: Request, _=Depends(op.require_auth)):
     else:
         msg = "پورت‌ها از بیرون بسته‌اند (فایروال VPS یا دیتاسنتر). پورت‌ها را در فایروال باز کن یا با «اسکن پورت» پورت دیگری انتخاب کن."
     return {"ok": True, "ports": out, "running": running, "message": msg}
-
-
-# ───────────────────────── اسکنر SNI (برای Reality) ─────────────────────────
-# SNI خوب = سایت بزرگ با TLS 1.3 و HTTP/2 و گواهی معتبر، با handshake سریع.
-SNI_CANDIDATES = [
-    "www.microsoft.com", "www.apple.com", "www.amazon.com", "www.google.com", "dl.google.com", "www.youtube.com",
-    "addons.mozilla.org", "www.mozilla.org", "www.samsung.com", "www.nvidia.com", "www.amd.com", "www.intel.com",
-    "www.asus.com", "www.cisco.com", "www.oracle.com", "www.ibm.com", "www.dell.com", "www.hp.com", "www.lenovo.com",
-    "www.logitech.com", "www.sony.com", "www.nintendo.com", "www.spotify.com", "www.tesla.com", "www.paypal.com",
-    "www.visa.com", "www.mastercard.com", "www.cloudflare.com", "www.bing.com", "www.office.com", "azure.microsoft.com",
-    "learn.microsoft.com", "github.com", "gitlab.com", "www.python.org", "www.docker.com", "ubuntu.com", "www.debian.org",
-    "www.adobe.com", "www.salesforce.com", "zoom.us", "www.speedtest.net", "www.booking.com", "www.airbnb.com",
-    "www.ebay.com", "www.walmart.com", "www.bbc.com", "www.cnn.com", "www.nytimes.com", "www.wikipedia.org",
-    "www.twitch.tv", "www.lovelive-anime.jp", "www.swift.org", "www.kernel.org", "www.mit.edu", "www.stanford.edu",
-]
-_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$")
-
-
-def _parse_domains(raw) -> list:
-    if isinstance(raw, list):
-        raw = "\n".join(str(x) for x in raw)
-    out = []
-    for part in re.split(r"[\s,،;]+", str(raw or "")):
-        part = part.strip().lower().replace("https://", "").replace("http://", "").split("/")[0]
-        if part and _DOMAIN_RE.match(part) and part not in out:
-            out.append(part)
-    return out
-
-
-async def _sni_probe(domain: str, timeout: float = 4.0) -> dict:
-    res = {"domain": domain, "ok": False, "ms": None, "alpn": None, "tls": None, "ip": None, "reason": ""}
-    try:
-        ip = await _resolve(domain)
-        res["ip"] = ip
-    except HTTPException:
-        res["reason"] = "resolve"
-        return res
-    except Exception:
-        res["reason"] = "resolve"
-        return res
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.set_alpn_protocols(["h2", "http/1.1"])
-    t0 = time.time()
-    try:
-        r, w = await asyncio.wait_for(asyncio.open_connection(ip, 443, ssl=ctx, server_hostname=domain), timeout)
-        res["ms"] = round((time.time() - t0) * 1000)
-        so = w.get_extra_info("ssl_object")
-        res["tls"] = so.version() if so else None
-        res["alpn"] = so.selected_alpn_protocol() if so else None
-        try:
-            w.close()
-            await w.wait_closed()
-        except Exception:
-            pass
-        if res["alpn"] == "h2" and res["tls"] == "TLSv1.3":
-            res["ok"] = True
-        else:
-            res["reason"] = "no_h2" if res["alpn"] != "h2" else "no_tls13"
-    except asyncio.TimeoutError:
-        res["reason"] = "timeout"
-    except ssl.SSLCertVerificationError:
-        res["reason"] = "bad_cert"
-    except ssl.SSLError:
-        res["reason"] = "no_tls13"
-    except Exception:
-        res["reason"] = "unreachable"
-    return res
-
-
-@router.post("/api/vps/sni-scan")
-async def api_vps_sni_scan(request: Request, _=Depends(op.require_auth)):
-    import main as M
-    body = await request.json()
-    custom = _parse_domains(body.get("custom"))[:40]
-    cands = list(dict.fromkeys(custom + (SNI_CANDIDATES if body.get("builtin", True) else [])))[:90]
-    if not cands:
-        raise HTTPException(status_code=400, detail="هیچ دامنه‌ای برای اسکن نیست")
-    _rate_limit(_client_key(request) + ":sni")
-    sem = asyncio.Semaphore(20)
-
-    async def one(d):
-        async with sem:
-            return await _sni_probe(d)
-
-    t0 = time.time()
-    rows = await asyncio.gather(*[one(d) for d in cands])
-    good = sorted([r for r in rows if r["ok"]], key=lambda r: r["ms"])
-    bad = [r for r in rows if not r["ok"]]
-    sid = str(body.get("server_id") or "").strip()
-    vps_cmd = None
-    sv = ex.xs_find_server(sid) if sid else None
-    if sv:
-        vps_cmd = f"curl -fsSL {M.get_web_base(M.get_host(request))}/xs/{sv['token']}/sni.py | python3"
-    return {
-        "ok": True, "scanned": len(cands), "seconds": round(time.time() - t0, 1),
-        "good": good[:40], "best": [r["domain"] for r in good[:5]], "bad_count": len(bad),
-        "bad": [{"domain": r["domain"], "reason": r["reason"]} for r in bad[:40]],
-        "vps_cmd": vps_cmd,
-        "note": "این اندازه‌گیری از روی پنل است. SNI واقعاً بهینه آن است که از خود VPS سریع باشد؛ دستور زیر را روی VPS اجرا کن تا همین لیست از دید VPS رتبه‌بندی شود.",
-    }
-
-
-_SNI_SCRIPT = r'''#!/usr/bin/env python3
-# رتبه‌بندی SNI از دید همین VPS: TLS1.3 + h2 + سرعت handshake
-import socket, ssl, time
-from concurrent.futures import ThreadPoolExecutor
-C = __C__
-def probe(d):
-    try:
-        ctx = ssl.create_default_context(); ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.set_alpn_protocols(["h2", "http/1.1"])
-        t = time.time(); s = socket.create_connection((d, 443), 4)
-        w = ctx.wrap_socket(s, server_hostname=d); ms = int((time.time() - t) * 1000)
-        a = w.selected_alpn_protocol(); w.close()
-        return (d, a == "h2", ms)
-    except Exception:
-        return (d, False, None)
-with ThreadPoolExecutor(20) as ex:
-    R = list(ex.map(probe, C))
-ok = sorted([r for r in R if r[1]], key=lambda r: r[2])
-print("بهترین SNI ها از دید این سرور:")
-for i, (d, _, ms) in enumerate(ok[:15], 1):
-    print(f"{i:2}. {d:<28} {ms} ms")
-print(f"\n{len(ok)} مورد از {len(C)} مناسب بود.")
-'''
-
-
-@router.get("/xs/{token}/sni.py")
-async def api_vps_sni_script(token: str):
-    from fastapi.responses import PlainTextResponse
-    if not ex.xs_find_by_token(token):
-        raise HTTPException(status_code=404, detail="not found")
-    return PlainTextResponse(_SNI_SCRIPT.replace("__C__", json.dumps(SNI_CANDIDATES)))
